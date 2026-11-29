@@ -70,7 +70,9 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
 )
 from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_model, get_parallel
+from sglang.srt.plugins import live_runtime
+from sglang.srt.plugins.live_runtime import BUILTIN_RPC_METHODS
+from sglang.srt.runtime_context import get_exec, get_model, get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -78,7 +80,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # The SchedulerWeightUpdaterManager methods Engine.collective_rpc may call.
-RPC_METHODS = ("save_remote_model", "save_sharded_model")
+RPC_METHODS = BUILTIN_RPC_METHODS
 
 
 def _merge_checksum_payloads(role_payloads: List[Tuple[str, Dict]]) -> Dict:
@@ -436,6 +438,8 @@ class SchedulerWeightUpdaterManager:
                 "begin_weight_update() and end_weight_update()",
             )
         handler = current_platform.get_weight_update_handlers().get(recv_req.handler)
+        if handler is None and get_exec().features.enable_live_runtime:
+            handler = live_runtime.get_weight_transport(recv_req.handler)
         if handler is None:
             return PluginWeightUpdateReqOutput(
                 success=False,
@@ -529,6 +533,8 @@ class SchedulerWeightUpdaterManager:
 
         # Only tags not yet released; each is recorded once its own release succeeds.
         tags = set(tags) - self.offload_tags
+        if tags and get_exec().features.enable_live_runtime:
+            live_runtime.run_quiesce_hooks(frozenset(tags))
 
         if GPU_MEMORY_TYPE_KV_CACHE in tags:
             if scheduler is not None:
@@ -603,6 +609,9 @@ class SchedulerWeightUpdaterManager:
                     if queue is not None:
                         queue.resume_memory_occupation()
             self.offload_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
+
+        if tags and get_exec().features.enable_live_runtime:
+            live_runtime.run_resume_hooks(frozenset(tags))
 
         return ResumeMemoryOccupationReqOutput()
 

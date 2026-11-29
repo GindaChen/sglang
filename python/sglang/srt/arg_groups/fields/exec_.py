@@ -244,6 +244,13 @@ class ExecFeatures(msgspec.Struct):
         bool,
         "Enable Multi-Item Scoring optimization. Combines query and multiple items into a single sequence for efficient batch processing. Requires --attention-backend flashinfer; auto-disables CUDA graph, radix cache, and chunked prefill.",
     ] = False
+    enable_live_runtime: A[
+        bool,
+        "Enable opt-in live-runtime plugin seams (dynamic RPC handlers, "
+        "weight-transport fallback, and quiesce/resume lifecycle hooks). "
+        "Intended for local development and debugging plugins only; "
+        "disabled by default.",
+    ] = False
 
 
 class ExecKernel(msgspec.Struct):

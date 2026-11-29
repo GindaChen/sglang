@@ -1092,6 +1092,27 @@ Target paths use fully-qualified dotted notation. Both formats are supported:
 
 ---
 
+## Live Runtime Seams (Opt-In)
+
+`sglang.srt.plugins.live_runtime` exposes opt-in hooks and registries for general plugins (`sglang.srt.plugins`) when the server is launched with `--enable-live-runtime` (default `False`). When disabled, built-in scheduling, RPC dispatch, and weight updates run unchanged.
+
+> **Warning**: `--enable-live-runtime` is intended for trusted local development and isolated sandbox environments only. Registered RPC handlers and weight transports execute inside scheduler and worker processes.
+
+```python
+from sglang.srt.plugins.live_runtime import register_rpc
+
+def handle_ping(scheduler, tag: str = "ok") -> str:
+    return f"pong:{tag}"
+
+register_rpc("ping", handle_ping)
+```
+
+- **Scheduler RPCs (`register_rpc` / `get_rpc` / `unregister_rpc`)**: Dispatched through `Engine.collective_rpc(method, **kwargs)` when `--enable-live-runtime` is set. Registered names cannot shadow built-in `RPC_METHODS` or `Scheduler` attributes. TP rank 0 returns its string payload through `Engine.collective_rpc`, while errors from any rank fail the call. Under pipeline parallelism (`pp_size > 1`), `scheduler_pp_mixin` returns the stage verdict.
+- **Weight transports (`register_weight_transport` / `get_weight_transport` / `unregister_weight_transport`)**: Extends `PluginWeightUpdateContext` (`plugin_weight_update`) to general plugins when no platform handler is registered for the requested handler name.
+- **Quiesce and resume hooks (`register_quiesce_hook` / `unregister_quiesce_hook` / `get_quiesce_hooks`, `register_resume_hook` / `unregister_resume_hook` / `get_resume_hooks`)**: Runs `fn(tags)` around `release_memory_occupation` / `resume_memory_occupation` when `--enable-live-runtime` is enabled.
+
+---
+
 ## File Reference
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>

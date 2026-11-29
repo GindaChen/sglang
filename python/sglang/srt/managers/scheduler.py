@@ -398,7 +398,7 @@ from sglang.srt.observability.startup_time import build_scheduler_startup_time
 from sglang.srt.observability.trace import process_tracing_init, trace_set_thread_info
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.platforms import current_platform
-from sglang.srt.plugins import load_plugins
+from sglang.srt.plugins import live_runtime, load_plugins
 from sglang.srt.rust_server.server import (
     RustServer,
     claim_sigterm_before_compiles,
@@ -6761,22 +6761,38 @@ class Scheduler(
         logger.info(
             f"handle_rpc_request: {recv_req.method}, param: {recv_req.parameters}"
         )
-
-        error = None
+        live_enabled = get_exec().features.enable_live_runtime
+        error, payload = None, ""
         try:
-            if recv_req.method not in RPC_METHODS:
+            if recv_req.method in RPC_METHODS:
+                getattr(self.weight_updater, recv_req.method)(recv_req.parameters or {})
+            elif (
+                live_enabled
+                and not hasattr(self, recv_req.method)
+                and (handler := live_runtime.get_rpc(recv_req.method)) is not None
+            ):
+                result = handler(self, **(recv_req.parameters or {}))
+                if result is not None and get_parallel().tp_rank == 0:
+                    payload = result if isinstance(result, str) else str(result)
+            else:
                 raise ValueError(
                     f"{recv_req.method!r} is not an RPC method; allowed: "
                     f"{', '.join(RPC_METHODS)}"
                 )
-            getattr(self.weight_updater, recv_req.method)(recv_req.parameters or {})
         except Exception as e:
             error = str(e)
             logger.error(f"Failed to call rpc {recv_req.method}: {error}")
 
-        errors = control_request_all_gather_object(error)
-        errors = [e for e in dict.fromkeys(errors) if e is not None]
-        return RpcReqOutput(success=not errors, message="; ".join(errors))
+        if not live_enabled:
+            errors = control_request_all_gather_object(error)
+            errors = [e for e in dict.fromkeys(errors) if e is not None]
+            return RpcReqOutput(success=not errors, message="; ".join(errors))
+
+        outcomes = control_request_all_gather_object((error, payload))
+        errors = [e for e, _ in outcomes if e is not None]
+        if errors:
+            return RpcReqOutput(success=False, message="; ".join(dict.fromkeys(errors)))
+        return RpcReqOutput(success=True, message=outcomes[0][1] if outcomes else "")
 
     def handle_update_weight_version(
         self, recv_req: UpdateWeightVersionReqInput
