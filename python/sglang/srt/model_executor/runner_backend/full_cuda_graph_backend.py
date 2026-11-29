@@ -17,6 +17,7 @@ torch.cuda.CUDAGraph per shape.
 
 from __future__ import annotations
 
+import logging
 from contextlib import AbstractContextManager, contextmanager
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
@@ -52,6 +53,8 @@ if TYPE_CHECKING:
         BaseCudaGraphRunner,
     )
     from sglang.srt.model_executor.runner.shape_key import ShapeKey
+
+logger = logging.getLogger(__name__)
 
 
 def _allocate_output_buffer(output: Any) -> Optional[Any]:
@@ -102,6 +105,20 @@ def _copy_output_to_buffer(output: Any, output_buffer: Any) -> Optional[Any]:
     return None
 
 
+def _create_cuda_graph(*, keep_graph: bool) -> tuple[torch.cuda.CUDAGraph, bool]:
+    if not keep_graph:
+        return torch.cuda.CUDAGraph(), False
+    try:
+        return torch.cuda.CUDAGraph(keep_graph=True), True
+    except Exception as e:
+        logger.debug(
+            "torch.cuda.CUDAGraph(keep_graph=True) unavailable (%s); "
+            "falling back to torch.cuda.CUDAGraph().",
+            e,
+        )
+        return torch.cuda.CUDAGraph(), False
+
+
 class FullCudaGraphBackend(BaseGraphBackend):
     """One torch.cuda.CUDAGraph per shape; attention metadata is
     captured inside the graph. Memory-saver-aware.
@@ -113,6 +130,7 @@ class FullCudaGraphBackend(BaseGraphBackend):
         *,
         enable_memory_saver: bool = False,
         reuse_output_buffer: bool = False,
+        keep_graph: bool = False,
     ) -> None:
         self._graphs: Dict[Any, torch.cuda.CUDAGraph] = {}
         self._outputs: Dict[Any, Any] = {}
@@ -124,6 +142,7 @@ class FullCudaGraphBackend(BaseGraphBackend):
         self._capture_stream: Optional[torch.cuda.Stream] = None
         self._precarve = GraphPoolPrecarve()
         self._reuse_output_buffer = reuse_output_buffer
+        self._keep_graph = keep_graph
         self._output_buffer: Optional[Any] = None
         self._memory_saver_adapter: Optional[Any] = TorchMemorySaverAdapter.create(
             enable=enable_memory_saver and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
@@ -200,7 +219,7 @@ class FullCudaGraphBackend(BaseGraphBackend):
             self._reuse_output_buffer = self._output_buffer is not None
         del warmup_output
 
-        graph = torch.cuda.CUDAGraph()
+        graph, needs_instantiate = _create_cuda_graph(keep_graph=self._keep_graph)
 
         graph_ctx: Callable[..., AbstractContextManager]
         if (
@@ -229,6 +248,18 @@ class FullCudaGraphBackend(BaseGraphBackend):
                 self._reuse_output_buffer = shared_output is not None
                 if shared_output is not None:
                     out = shared_output
+
+        if needs_instantiate:
+            if (
+                self._memory_saver_adapter is not None
+                and self._memory_saver_adapter.enabled
+            ):
+                with self._memory_saver_adapter.region(
+                    tag=GPU_MEMORY_TYPE_CUDA_GRAPH, enable_cpu_backup=True
+                ):
+                    graph.instantiate()
+            else:
+                graph.instantiate()
 
         if profiler is not None:
             profiler.step()
