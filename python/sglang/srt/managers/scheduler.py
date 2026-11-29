@@ -398,7 +398,7 @@ from sglang.srt.observability.startup_time import build_scheduler_startup_time
 from sglang.srt.observability.trace import process_tracing_init, trace_set_thread_info
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.platforms import current_platform
-from sglang.srt.plugins import load_plugins
+from sglang.srt.plugins import live_runtime, load_plugins
 from sglang.srt.rust_server.server import (
     RustServer,
     claim_sigterm_before_compiles,
@@ -6761,22 +6761,35 @@ class Scheduler(
         logger.info(
             f"handle_rpc_request: {recv_req.method}, param: {recv_req.parameters}"
         )
-
-        error = None
+        error, payload = None, ""
         try:
-            if recv_req.method not in RPC_METHODS:
+            if recv_req.method in RPC_METHODS:
+                # Built-in collective RPCs (e.g. save_remote_model) live on weight_updater.
+                rpc_fn = getattr(self.weight_updater, recv_req.method)
+                rpc_fn(recv_req.parameters or {})
+            elif (
+                get_exec().features.enable_live_runtime
+                and not hasattr(self, recv_req.method)
+                and (handler := live_runtime.get_rpc(recv_req.method)) is not None
+            ):
+                result = handler(self, **(recv_req.parameters or {}))
+                if result is not None:
+                    payload = result if isinstance(result, str) else str(result)
+            else:
                 raise ValueError(
                     f"{recv_req.method!r} is not an RPC method; allowed: "
                     f"{', '.join(RPC_METHODS)}"
                 )
-            getattr(self.weight_updater, recv_req.method)(recv_req.parameters or {})
         except Exception as e:
             error = str(e)
             logger.error(f"Failed to call rpc {recv_req.method}: {error}")
 
         errors = control_request_all_gather_object(error)
         errors = [e for e in dict.fromkeys(errors) if e is not None]
-        return RpcReqOutput(success=not errors, message="; ".join(errors))
+        return RpcReqOutput(
+            success=not errors,
+            message="; ".join(errors) if errors else payload,
+        )
 
     def handle_update_weight_version(
         self, recv_req: UpdateWeightVersionReqInput

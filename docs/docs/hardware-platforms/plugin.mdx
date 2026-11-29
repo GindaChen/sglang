@@ -1092,6 +1092,24 @@ Target paths use fully-qualified dotted notation. Both formats are supported:
 
 ---
 
+## Live Runtime RPC Registry (Opt-In)
+
+`sglang.srt.plugins.live_runtime` exposes an opt-in scheduler RPC registry for general plugins (`sglang.srt.plugins`) when the server is launched with `--enable-live-runtime` (default `False`). When disabled, built-in RPC dispatch runs unchanged.
+
+> **Warning**: `--enable-live-runtime` is intended for trusted local development and isolated sandbox environments only. Registered RPC handlers execute inside scheduler processes.
+
+```python
+from sglang.srt.plugins.live_runtime import register_rpc
+
+@register_rpc("ping")
+def handle_ping(scheduler, tag: str = "ok") -> str:
+    return f"pong:{tag}"
+```
+
+- **Scheduler RPCs (`register_rpc` / `get_rpc` / `unregister_rpc`)**: Dispatched through `Engine.collective_rpc(method, **kwargs)` when `--enable-live-runtime` is set. Registered names cannot shadow built-in `RPC_METHODS` or `Scheduler` attributes. TP rank 0 returns its string payload through `Engine.collective_rpc`, while errors from any rank fail the call. Under pipeline parallelism (`pp_size > 1`), `scheduler_pp_mixin` returns the stage verdict.
+
+---
+
 ## File Reference
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
