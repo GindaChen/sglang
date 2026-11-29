@@ -1823,18 +1823,50 @@ class ModelRunner:
             getattr(self.decode_cuda_graph_runner, "capture_bs", []) or []
         )
 
-    def recapture_decode_cuda_graph(self):
+    def _filter_decode_capture_bs(self, capture_bs: list[int]) -> list[int]:
+        filtered_bs = sorted({int(b) for b in capture_bs if int(b) > 0})
+        if not filtered_bs:
+            raise ValueError(
+                f"capture_bs must contain at least one positive batch size, got {capture_bs!r}"
+            )
+        shared_out = self.graph_shared_output
+        if shared_out is not None:
+            needed_rows = max(filtered_bs) * self.decode_num_tokens_per_req()
+            if needed_rows > shared_out.max_rows:
+                raise ValueError(
+                    f"capture_bs={filtered_bs} requires {needed_rows} shared logits rows, "
+                    f"exceeding allocated max_rows={shared_out.max_rows}"
+                )
+        return filtered_bs
+
+    def recapture_decode_cuda_graph(self, capture_bs: Optional[list[int]] = None):
         # A spec worker that captures its draft's graphs inside the draft
         # placement scopes leaves the draft runner holding its eager runner in
         # place of a decode graph. Recapturing here runs outside those scopes,
         # and for a draft the capture raises after clearing the eager runner.
-        owns_no_decode_graph = (
-            self.decode_cuda_graph_runner is None
-            or self.decode_cuda_graph_runner is self.eager_runner
-        )
+        prev_runner = self.decode_cuda_graph_runner
+        owns_no_decode_graph = prev_runner is None or prev_runner is self.eager_runner
         if self.is_draft_worker and owns_no_decode_graph:
             return
-        self.init_decode_cuda_graph()
+
+        cfg = get_exec().graph.cuda_graph_config
+        old_bs = list(cfg.decode.bs) if cfg is not None else None
+        if capture_bs is not None:
+            filtered_bs = self._filter_decode_capture_bs(capture_bs)
+            if cfg is not None:
+                cfg.decode.bs = filtered_bs
+
+        try:
+            self.init_decode_cuda_graph()
+        except Exception:
+            if not self.is_draft_worker:
+                self.decode_cuda_graph_runner = self.eager_runner
+                self.decode_cuda_graph_captured = False
+                self.decode_cuda_graph_capture_bs = []
+            raise
+        finally:
+            if cfg is not None and old_bs is not None:
+                cfg.decode.bs = old_bs
 
     def ensure_decode_cuda_graphs(self, capture_bs: Optional[list[int]] = None):
         """Idempotently capture decode CUDA graphs after startup.
@@ -1861,7 +1893,7 @@ class ModelRunner:
                 "model_runner.ensure_decode_cuda_graphs", disable_cuda_graph=False
             )
 
-        if capture_bs:
+        if capture_bs and cfg is not None:
             # Capture-to-fit: only the requested (router-sized) batch sizes.
             filtered_bs = sorted({int(b) for b in capture_bs if int(b) > 0})
             if filtered_bs:

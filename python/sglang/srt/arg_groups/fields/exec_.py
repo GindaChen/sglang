@@ -817,6 +817,11 @@ class ExecGraph(msgspec.Struct):
         bool,
         "Enable debug/eager mode for CUDA graph using breakable CUDA graph. When enabled, graph breaks are inserted so every operation runs eagerly while still going through the CUDA graph capture / replay path. Useful for debugging CUDA graph capture / replay issues.",
     ] = False
+    keep_cuda_graph_templates: A[
+        bool,
+        "Retain raw CUDA graph templates (torch.cuda.CUDAGraph(keep_graph=True)) "
+        "for in-place kernel parameter updates; disabled by default.",
+    ] = False
 
     # -------------------------------------------------------------------------
     # Torch compile

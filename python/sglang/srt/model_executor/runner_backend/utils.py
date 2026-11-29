@@ -155,6 +155,13 @@ def resolve_decode_backend(
     if full_backend_cls is None:
         full_backend_cls = FullCudaGraphBackend
 
+    keep_graph = bool(get_exec().graph.keep_cuda_graph_templates)
+    if keep_graph and full_backend_cls is FullCudaGraphBackend:
+        return full_backend_cls(
+            cuda_graph_runner,
+            enable_memory_saver=enable_memory_saver,
+            keep_graph=True,
+        )
     return full_backend_cls(
         cuda_graph_runner,
         enable_memory_saver=enable_memory_saver,
