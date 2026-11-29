@@ -832,6 +832,13 @@ class Scheduler(
 
         self.init_rank_consensus_checker()
 
+        if get_exec().features.enable_live_runtime:
+            from sglang.srt.plugins.builtin_live_reload import (
+                register_builtin_live_reload,
+            )
+
+            register_builtin_live_reload()
+
         self.is_initializing = False
         self.init_startup_timing_summary()
 

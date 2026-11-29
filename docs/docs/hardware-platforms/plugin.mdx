@@ -1107,6 +1107,10 @@ def handle_ping(scheduler, tag: str = "ok") -> str:
 ```
 
 - **Scheduler RPCs (`register_rpc` / `get_rpc` / `unregister_rpc`)**: Dispatched through `Engine.collective_rpc(method, **kwargs)` when `--enable-live-runtime` is set. Registered names cannot shadow built-in `RPC_METHODS` or `Scheduler` attributes. TP rank 0 returns its string payload through `Engine.collective_rpc`, while errors from any rank fail the call. Under pipeline parallelism (`pp_size > 1`), `scheduler_pp_mixin` returns the stage verdict.
+- **Built-in live-reload plugin (`sglang.srt.plugins.builtin_live_reload`)**: Auto-registered in `Scheduler.__init__` when `--enable-live-runtime` is enabled (without overriding custom handlers already registered by external plugins). Provides three RPCs and matching `Engine` helpers:
+  - `Engine.hot_reload_forward(path, sha256=None)`: Verifies file SHA-256 across all TP ranks, calls `make_forward(orig_forward)`, validates `ProcessStateGuard` / `parameter_layout(model)`, swaps `model.forward`, flushes caches, and recaptures decode CUDA graphs (rolling back on failure).
+  - `Engine.restore_forward()`: Restores the original `model.forward`, flushes caches, recaptures decode CUDA graphs, and verifies `ProcessStateGuard`.
+  - `Engine.reset_runtime_state(seed=None, empty_cache=True)`: Drains overlap results, flushes caches, zeroes Mamba/SSM pools (including slot siblings and MTP draft pools), and reseeds RNGs.
 
 ---
 
