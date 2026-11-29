@@ -935,7 +935,12 @@ class TokenizerControlMixin:
         self.auto_create_handle_loop()
         results = await self.rpc_communicator(obj)
         errors = dict.fromkeys(r.message for r in results if not r.success)
-        return RpcReqOutput(success=not errors, message="; ".join(errors))
+        if errors:
+            return RpcReqOutput(success=False, message="; ".join(errors))
+        return RpcReqOutput(
+            success=True,
+            message=results[0].message if results else "",
+        )
 
     async def check_weights(
         self: TokenizerManager,
