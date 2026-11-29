@@ -17,6 +17,20 @@ from sglang.srt.arg_groups.argparse_actions import DeprecatedAction
 from sglang.srt.utils.common import human_readable_int
 
 
+SCHEDULE_POLICY_CHOICES = (
+    "lpm",
+    "random",
+    "fcfs",
+    "dfs-weight",
+    "lof",
+    "priority",
+    "routing-key",
+    "hrrn",
+    "shortest-prefill-first",
+    "uniboost",
+)
+
+
 class Schedule(msgspec.Struct):
     """Namespace ``schedule``."""
 
@@ -95,18 +109,7 @@ class Schedule(msgspec.Struct):
         str,
         Arg(
             help="The scheduling policy of the requests.",
-            choices=[
-                "lpm",
-                "random",
-                "fcfs",
-                "dfs-weight",
-                "lof",
-                "priority",
-                "routing-key",
-                "hrrn",
-                "shortest-prefill-first",
-                "uniboost",
-            ],
+            choices=list(SCHEDULE_POLICY_CHOICES),
         ),
     ] = "fcfs"
     shortest_prefill_aging_factor: A[

@@ -6,9 +6,11 @@ time; it only reads it.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
+from sglang.srt.arg_groups.fields.schedule import SCHEDULE_POLICY_CHOICES
 from sglang.srt.environ import envs, exportable_env_vars
 from sglang.srt.managers.io_struct import (
     GetInternalStateReq,
@@ -16,8 +18,17 @@ from sglang.srt.managers.io_struct import (
     SetInternalStateReq,
     SetInternalStateReqOutput,
 )
+from sglang.srt.managers.min_free_slots_delayer import (
+    MinFreeSlotsDelayer,
+    resolve_min_free_slots,
+)
 from sglang.srt.managers.scheduler_components.memory_usage import build_memory_usage
-from sglang.srt.runtime_context import get_context, get_exec, get_parallel
+from sglang.srt.runtime_context import (
+    get_context,
+    get_exec,
+    get_parallel,
+    get_schedule,
+)
 from sglang.srt.server_args import compute_world_size, redact_server_args_secrets
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
 
@@ -28,6 +39,18 @@ logger = logging.getLogger(__name__)
 
 # The CUDA graph phases whose captured memory a PD router attributes to decode.
 _DECODE_GRAPH_PHASES = ("decode", "target_verify", "draft_decode", "draft_extend")
+_LIVE_CONFIG_KEYS = frozenset(
+    {
+        "max_running_requests",
+        "max_prefill_tokens",
+        "schedule_policy",
+        "chunked_prefill_size",
+    }
+)
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 class UpdateRejected(Exception):
@@ -38,6 +61,9 @@ class SchedulerInternalStateController:
     def __init__(self, scheduler: Scheduler, record_step_time: bool) -> None:
         self.scheduler = scheduler
         self.record_step_time = record_step_time
+        self._boot_max_running_requests = scheduler.max_running_requests
+        self._boot_max_prefill_tokens = scheduler.max_prefill_tokens
+        self._boot_chunked_prefill_size = scheduler.chunked_prefill_size
 
     # ---------------------------------------------------------------- readback
 
@@ -157,9 +183,17 @@ class SchedulerInternalStateController:
                 if handler is None:
                     raise UpdateRejected(f"Updating {key} is not supported.")
                 handler.validate(key, value)
+            live_requested = {
+                k: v for k, v in requested.items() if k in _LIVE_CONFIG_KEYS
+            }
+            if live_requested:
+                self._validate_live_config(live_requested)
         except UpdateRejected as rejection:
             logger.warning(str(rejection))
             return SetInternalStateReqOutput(updated=False)
+
+        if any(k in _LIVE_CONFIG_KEYS for k in requested):
+            self.scheduler.wait_for_launched_forward()
 
         # Worker commands apply directly; config keys land in one override.
         overrides = {}
@@ -167,11 +201,13 @@ class SchedulerInternalStateController:
             overrides.update(handlers[key].apply(key, value) or {})
         if overrides:
             get_context().override(source="update_server_args", **overrides)
+            if "schedule_policy" in overrides or "chunked_prefill_size" in overrides:
+                self.scheduler.init_schedule_policy()
             logger.info(f"Config updated via context override: {overrides}")
         return SetInternalStateReqOutput(updated=True)
 
     def _update_handlers(self) -> Dict[str, _UpdateHandler]:
-        return {
+        handlers = {
             "pp_max_micro_batch_size": _UpdateHandler(
                 self._validate_pp_micro_batch_size, _override
             ),
@@ -188,6 +224,109 @@ class SchedulerInternalStateController:
                 self._validate_dspark_clear_records, self._apply_dspark_clear_records
             ),
         }
+        if get_exec().features.enable_live_runtime:
+            for key in _LIVE_CONFIG_KEYS:
+                handlers[key] = _UpdateHandler(
+                    lambda _k, _v: None, self._apply_live_config_field
+                )
+        return handlers
+
+    def _validate_live_config(self, values: Dict[str, Any]) -> None:
+        par, sched, cfg = get_parallel(), self.scheduler, get_schedule()
+        if (
+            par.pp_size > 1
+            or par.num_dp_ranks > 1
+            or par.dp_size > 1
+            or par.attn_dp_size > 1
+        ):
+            raise UpdateRejected("Live config requires pp_size==1 and dp_size==1.")
+
+        def _chk(name: str, val: Any, cap: Optional[int], lo: int = 1) -> None:
+            if not _is_strict_int(val) or val < lo:
+                raise UpdateRejected(f"{name}={val!r} < {lo} or non-int.")
+            if cap is not None and val > cap:
+                raise UpdateRejected(f"{name}={val} > boot cap {cap}.")
+
+        if "max_running_requests" in values:
+            _chk(
+                "max_running_requests",
+                values["max_running_requests"],
+                self._boot_max_running_requests,
+                max(1, len(sched.running_batch.reqs)),
+            )
+        eff_pref = values.get("max_prefill_tokens", sched.max_prefill_tokens)
+        if "max_prefill_tokens" in values:
+            _chk("max_prefill_tokens", eff_pref, self._boot_max_prefill_tokens)
+        eff_chunk = values.get("chunked_prefill_size", sched.chunked_prefill_size)
+        if "chunked_prefill_size" in values:
+            if (
+                self._boot_chunked_prefill_size is None
+                or self._boot_chunked_prefill_size <= 0
+            ):
+                raise UpdateRejected("chunked_prefill_size disabled at boot.")
+            _chk("chunked_prefill_size", eff_chunk, self._boot_chunked_prefill_size)
+            if (
+                sched.chunked_req is not None
+                or sched.chunked_reqs
+                or sched.waiting_queue
+            ):
+                raise UpdateRejected("chunked_prefill_size requires idle queues.")
+        if (
+            eff_chunk is not None
+            and eff_chunk > 0
+            and eff_pref is not None
+            and eff_pref < eff_chunk
+        ):
+            raise UpdateRejected(f"max_prefill_tokens {eff_pref} < chunk {eff_chunk}.")
+        if "schedule_policy" in values:
+            pol = values["schedule_policy"]
+            if pol not in SCHEDULE_POLICY_CHOICES or sched.waiting_queue:
+                raise UpdateRejected(
+                    f"Invalid schedule_policy {pol!r} or non-empty queue."
+                )
+            if sched.enable_priority_scheduling and pol not in ("fcfs", "lof"):
+                raise UpdateRejected(
+                    f"schedule_policy={pol!r} breaks priority scheduling."
+                )
+            if cfg.shortest_prefill_aging_factor and pol != "shortest-prefill-first":
+                raise UpdateRejected(f"schedule_policy={pol!r} breaks aging factor.")
+            if cfg.enable_uniboost_gamma_ada and pol != "uniboost":
+                raise UpdateRejected(f"schedule_policy={pol!r} breaks gamma_ada.")
+
+    def _apply_live_config_field(self, key: str, value: Any) -> Dict[str, Any]:
+        scheduler = self.scheduler
+        if key == "max_running_requests":
+            scheduler.max_running_requests = value
+            if scheduler.load_inquirer is not None:
+                scheduler.load_inquirer = dataclasses.replace(
+                    scheduler.load_inquirer, max_running_requests=value
+                )
+            if scheduler.kv_events_publisher is not None:
+                scheduler.kv_events_publisher.max_running_requests = value
+            min_slots = resolve_min_free_slots(
+                get_schedule().min_free_slots_delay,
+                value,
+                is_dflash_family=scheduler.spec_algorithm.is_dflash_family(),
+            )
+            scheduler.min_free_slots_delayer = (
+                MinFreeSlotsDelayer(min_free_slots=min_slots)
+                if min_slots is not None
+                else None
+            )
+            return {
+                "max_running_requests": value,
+                "pp_max_micro_batch_size": value,
+            }
+        elif key == "max_prefill_tokens":
+            scheduler.max_prefill_tokens = value
+        elif key == "chunked_prefill_size":
+            scheduler.chunked_prefill_size = value
+            scheduler.is_mixed_chunk = get_schedule().enable_mixed_chunk
+            if scheduler.dynamic_chunk_sizer is not None:
+                scheduler.dynamic_chunk_sizer.chunked_prefill_size = value
+        elif key == "schedule_policy":
+            scheduler.schedule_policy = value
+        return {key: value}
 
     def _validate_pp_micro_batch_size(self, key: str, value: Any) -> None:
         upper = self.scheduler.max_running_requests // get_parallel().pp_size

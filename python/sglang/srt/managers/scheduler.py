@@ -4608,7 +4608,13 @@ class Scheduler(
         num_held_rows: int = 0,
         admitted_reqs: Sequence[Req] = (),
     ) -> int:
-        pp_budget = get_parallel().pp_max_micro_batch_size - running_bs
+        pp_budget = (
+            min(
+                get_parallel().pp_max_micro_batch_size,
+                self.max_running_requests,
+            )
+            - running_bs
+        )
         # Rows the counted requests may occupy: the free rows, plus the rows that
         # counted requests already hold (a continuing chunk, a session borrow),
         # minus the rows promised to beam members, both of running groups and of
