@@ -24,6 +24,7 @@ import atexit
 import copy
 import dataclasses
 import gc
+import json
 import logging
 import multiprocessing as mp
 import os
@@ -1910,6 +1911,34 @@ class Engine(EngineScoreMixin, EngineBase):
 
     def save_sharded_model(self, **kwargs):
         self.collective_rpc("save_sharded_model", **kwargs)
+
+    def hot_reload_forward(self, path: str, sha256: Optional[str] = None) -> Dict:
+        """Hot-reload ``model.forward`` across all TP ranks (requires --enable-live-runtime)."""
+        import hashlib
+        from pathlib import Path
+
+        digest = (
+            sha256
+            if sha256 is not None
+            else hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        )
+        return json.loads(
+            self.collective_rpc("hot_reload_forward", path=str(path), sha256=digest)
+        )
+
+    def restore_forward(self) -> Dict:
+        """Restore the original ``model.forward`` across all TP ranks."""
+        return json.loads(self.collective_rpc("restore_forward"))
+
+    def reset_runtime_state(
+        self, seed: Optional[int] = None, empty_cache: bool = True
+    ) -> Dict:
+        """Flush caches, zero Mamba/SSM pools, and reseed RNGs across all TP ranks."""
+        return json.loads(
+            self.collective_rpc(
+                "reset_runtime_state", seed=seed, empty_cache=empty_cache
+            )
+        )
 
     # score() and async_score() are provided by EngineScoreMixin
 
