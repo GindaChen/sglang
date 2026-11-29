@@ -28,6 +28,7 @@ from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Deque,
     Dict,
     List,
@@ -119,7 +120,10 @@ from sglang.srt.disaggregation.utils import (
     prepare_abort,
 )
 from sglang.srt.distributed import bootstrap
-from sglang.srt.distributed.communication_op import control_request_all_gather_object
+from sglang.srt.distributed.communication_op import (
+    control_request_all_gather_object,
+    control_request_barrier,
+)
 from sglang.srt.distributed.parallel_state import (
     abort_distributed_environment,
     close_custom_all_reduce,
@@ -513,6 +517,25 @@ def _accumulate_decode_moment(
 
 _is_npu = is_npu()
 _is_hip = is_hip()
+
+
+def _zero_mamba_pool(mamba_pool: Any) -> None:
+    """Zero all tensor buffers in a Mamba/SSM pool and its slot siblings."""
+    if mamba_pool is None:
+        return
+    cache = mamba_pool.mamba_cache
+    if cache is not None:
+        for value in vars(cache).values():
+            if value is None:
+                continue
+            tensors = value if isinstance(value, (list, tuple)) else (value,)
+            for t in tensors:
+                if torch.is_tensor(t) and t.numel() > 0:
+                    t.zero_()
+    for sibling in mamba_pool._slot_siblings:
+        for _, buffer, _, _ in sibling.iter_transfer_state_entries():
+            if torch.is_tensor(buffer) and buffer.numel() > 0:
+                buffer.zero_()
 
 
 class Scheduler(
@@ -6793,6 +6816,71 @@ class Scheduler(
         if errors:
             return RpcReqOutput(success=False, message="; ".join(dict.fromkeys(errors)))
         return RpcReqOutput(success=True, message=outcomes[0][1] if outcomes else "")
+
+    def _drain_overlap_results(self) -> None:
+        if self.enable_overlap:
+            self.wait_for_launched_forward()
+            while self.result_queue:
+                tmp_batch, tmp_result = self.result_queue.popleft()
+                self.process_batch_result(tmp_batch, tmp_result)
+            self.running_batch.filter_batch()
+            if self.last_batch is not None and not self.prefill_launched_reqs:
+                self.last_batch.filter_batch()
+                if self.last_batch.is_empty():
+                    self.last_batch = None
+        elif self.enable_overlap_mlx:
+            self._drain_mlx_pending_jobs()
+        self.wait_for_launched_forward()
+        current_platform.synchronize()
+
+    def step_gap_barrier(self, fn: Optional[Callable[[], Any]] = None) -> Any:
+        """Drain overlap results, verify idle across ranks, and run ``fn`` at a step boundary."""
+        if get_parallel().pp_size > 1:
+            raise RuntimeError("step_gap_barrier is not supported with pp_size > 1")
+        self._drain_overlap_results()
+        idle = (
+            self.is_fully_idle(ignore_waiting=self.pause_state.paused)
+            and not self.prefill_launched_reqs
+        )
+        if not all(control_request_all_gather_object(idle)):
+            raise RuntimeError(
+                "Cannot enter step_gap_barrier while requests are running or pending."
+            )
+        control_request_barrier()
+        if fn is None:
+            return None
+        err, result = None, None
+        try:
+            result = fn()
+        except Exception as e:
+            err = str(e)
+            logger.error(f"step_gap_barrier callback failed: {err}")
+        errors = [
+            e
+            for e in dict.fromkeys(control_request_all_gather_object(err))
+            if e is not None
+        ]
+        if errors:
+            raise RuntimeError(f"step_gap_barrier failed: {'; '.join(errors)}")
+        return result
+
+    def reset_runtime_state(
+        self,
+        *,
+        empty_cache: bool = True,
+        seed: Optional[int] = None,
+    ) -> bool:
+        """Drain overlap, flush caches, zero Mamba/SSM pools if present, and reseed RNGs."""
+        self._drain_overlap_results()
+        if self.prefill_launched_reqs or not self.flush_cache(empty_cache=empty_cache):
+            return False
+        _zero_mamba_pool(getattr(self.req_to_token_pool, "mamba_pool", None))
+        for pool in self.tp_worker.model_runner.mtp_draft_mamba_pools:
+            _zero_mamba_pool(pool)
+        effective_seed = self.random_seed if seed is None else seed
+        if effective_seed is not None:
+            set_random_seed(effective_seed)
+        return True
 
     def handle_update_weight_version(
         self, recv_req: UpdateWeightVersionReqInput

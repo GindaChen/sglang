@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
+import sys
 import threading
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 _LOCK = threading.RLock()
+_UNSET = object()
 
 BUILTIN_RPC_METHODS = ("save_remote_model", "save_sharded_model")
 
@@ -126,3 +131,149 @@ def reset_live_runtime_registries() -> None:
     with _LOCK:
         for coll in (_RPC_HANDLERS, _WEIGHT_TRANSPORTS, _QUIESCE_HOOKS, _RESUME_HOOKS):
             coll.clear()
+
+
+def parameter_layout(
+    model: Optional[Any],
+) -> Dict[str, Tuple[int, Tuple[int, ...], Tuple[int, ...], str]]:
+    """Fingerprint parameter and buffer ``(data_ptr, shape, stride, dtype)``."""
+    if model is None:
+        return {}
+    return {
+        f"{k}:{n}": (t.data_ptr(), tuple(t.shape), tuple(t.stride()), str(t.dtype))
+        for k, it in (("p", model.named_parameters()), ("b", model.named_buffers()))
+        for n, t in it
+    }
+
+
+def _env_digest() -> Tuple[str, Dict[str, str]]:
+    """Hash env vars without retaining or logging secret values."""
+    per_key, agg = {}, hashlib.sha256()
+    for k in sorted(os.environ):
+        vh = hashlib.sha256(os.environ[k].encode("utf-8", "replace")).hexdigest()[:16]
+        per_key[k] = vh
+        agg.update(f"{k}={vh}\n".encode("utf-8", "replace"))
+    return agg.hexdigest(), per_key
+
+
+def _capture_flags() -> Dict[str, Any]:
+    import torch
+
+    flags: Dict[str, Any] = {
+        "grad_enabled": bool(torch.is_grad_enabled()),
+        "float32_matmul_precision": torch.get_float32_matmul_precision(),
+        "deterministic_algorithms": bool(torch.are_deterministic_algorithms_enabled()),
+        "deterministic_algorithms_warn_only": bool(
+            torch.is_deterministic_algorithms_warn_only_enabled()
+        ),
+        "cuda_allow_tf32": bool(torch.backends.cuda.matmul.allow_tf32),
+        "cudnn_allow_tf32": bool(torch.backends.cudnn.allow_tf32),
+        "cudnn_deterministic": bool(torch.backends.cudnn.deterministic),
+        "cudnn_benchmark": bool(torch.backends.cudnn.benchmark),
+        "cudnn_enabled": bool(torch.backends.cudnn.enabled),
+    }
+    if torch.cuda.is_initialized():
+        dev = torch.cuda.current_device()
+        flags["cuda_stream"] = (dev, int(torch.cuda.current_stream(dev).cuda_stream))
+    return flags
+
+
+class ProcessStateDriftError(RuntimeError):
+    """Raised when ProcessStateGuard detects fatal state or weight-layout drift."""
+
+
+@dataclass(frozen=True)
+class ProcessStateDrift:
+    fatal: Tuple[str, ...] = ()
+    advisory: Tuple[str, ...] = ()
+
+    @property
+    def ok(self) -> bool:
+        return not self.fatal
+
+
+class ProcessStateGuard:
+    """Fingerprints and verifies torch/CUDA flags, sys.path, env digest, and model layout."""
+
+    def __init__(
+        self, model: Optional[Any] = None, *, restore_on_error: bool = False
+    ) -> None:
+        self._model, self._restore_on_error = model, restore_on_error
+        self.flags = _capture_flags()
+        self.sys_path = tuple(sys.path)
+        self.env_digest, self._env_key_digests = _env_digest()
+        self.weight_layout = parameter_layout(model)
+
+    @classmethod
+    def capture(
+        cls, model: Optional[Any] = None, *, restore_on_error: bool = False
+    ) -> ProcessStateGuard:
+        return cls(model=model, restore_on_error=restore_on_error)
+
+    def check(self, model: Optional[Any] = _UNSET) -> ProcessStateDrift:
+        cur = _capture_flags()
+        fatal = [
+            f"flag:{k}:{exp!r}!={cur.get(k)!r}"
+            for k, exp in self.flags.items()
+            if cur.get(k) != exp
+        ]
+        if tuple(sys.path) != self.sys_path:
+            fatal.append(f"sys.path:{len(self.sys_path)}!={len(sys.path)}")
+        target = self._model if model is _UNSET else model
+        if target is not None or self.weight_layout:
+            cur_l = parameter_layout(target)
+            if cur_l != self.weight_layout:
+                fatal.append(
+                    f"weight_layout:missing={sorted(self.weight_layout.keys() - cur_l.keys())[:5]},"
+                    f"extra={sorted(cur_l.keys() - self.weight_layout.keys())[:5]},"
+                    f"changed={sorted(k for k in self.weight_layout.keys() & cur_l.keys() if self.weight_layout[k] != cur_l[k])[:5]}"
+                )
+        advisory: list[str] = []
+        cur_dig, cur_keys = _env_digest()
+        if cur_dig != self.env_digest:
+            changed = sorted(
+                k
+                for k in self._env_key_digests.keys() | cur_keys.keys()
+                if self._env_key_digests.get(k) != cur_keys.get(k)
+            )
+            msg = f"env_digest:keys_changed={changed}({self.env_digest[:12]}->{cur_dig[:12]})"
+            advisory.append(msg)
+            logger.warning("Advisory process state drift: %s", msg)
+        return ProcessStateDrift(fatal=tuple(fatal), advisory=tuple(advisory))
+
+    def verify(self, model: Optional[Any] = _UNSET) -> ProcessStateDrift:
+        drift = self.check(model=model)
+        if drift.fatal:
+            raise ProcessStateDriftError("; ".join(drift.fatal))
+        return drift
+
+    def restore(self) -> None:
+        import torch
+
+        sys.path[:] = list(self.sys_path)
+        torch.set_float32_matmul_precision(self.flags["float32_matmul_precision"])
+        torch.backends.cuda.matmul.allow_tf32 = self.flags["cuda_allow_tf32"]
+        torch.backends.cudnn.allow_tf32 = self.flags["cudnn_allow_tf32"]
+        torch.backends.cudnn.deterministic = self.flags["cudnn_deterministic"]
+        torch.backends.cudnn.benchmark = self.flags["cudnn_benchmark"]
+        torch.backends.cudnn.enabled = self.flags["cudnn_enabled"]
+        torch.use_deterministic_algorithms(
+            self.flags["deterministic_algorithms"],
+            warn_only=self.flags["deterministic_algorithms_warn_only"],
+        )
+        torch.set_grad_enabled(self.flags["grad_enabled"])
+
+    def __enter__(self) -> ProcessStateGuard:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, _exc_tb: Any) -> None:
+        if exc_type is None:
+            self.verify()
+            return
+        if self._restore_on_error:
+            self.restore()
+        drift = self.check()
+        if drift.fatal:
+            raise ProcessStateDriftError(
+                f"Fatal state drift after {exc_type.__name__}: {'; '.join(drift.fatal)}"
+            ) from exc_val
