@@ -11,7 +11,7 @@ from sglang.srt.layers.layer_boundary import layout
 from sglang.srt.layers.moe import utils as moe_utils
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 def resolve(ep=2, tp=2, a2a="none", mode="prefill"):
